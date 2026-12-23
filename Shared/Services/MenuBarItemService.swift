@@ -6,7 +6,7 @@
 import Foundation
 
 enum MenuBarItemService {
-    static let name = "local.Ice.MenuBarItemService"
+    static let name = "local.Hide.MenuBarItemService"
 }
 
 extension MenuBarItemService {

@@ -8,7 +8,7 @@ import Cocoa
 
 enum AXHelpers {
     private static let queue: DispatchQueue = {
-        // The default timeout is 6 seconds, so one hung app would freeze Ice.
+        // The default timeout is 6 seconds, so one hung app would freeze Hide.
         UIElement.globalMessagingTimeout = 0.25
         return DispatchQueue.targetingGlobal(
             label: "AXHelpers.queue",

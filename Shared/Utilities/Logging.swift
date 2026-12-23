@@ -20,9 +20,6 @@ extension Logger {
     /// The default logger.
     static let `default` = Logger(.default)
 
-    /// The logger for hotkey operations.
-    static let hotkeys = Logger(category: "Hotkeys")
-
     /// The logger for serialization operations.
     static let serialization = Logger(category: "Serialization")
 }
