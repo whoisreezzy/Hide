@@ -30,6 +30,8 @@ out=build/release
 mkdir -p $out
 rm -f $out/Hide-*.zip $out/appcast.xml
 ditto -c -k --keepParent build/Hide.app $out/Hide-$version.zip
+# Leave only the installed copy: with two, macOS can open the wrong one.
+rm -rf build/Hide.app
 build/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast --account Hide --maximum-deltas 0 \
     --download-url-prefix "https://github.com/$repo/releases/download/v$version/" $out
 grep -q 'sparkle:edSignature' $out/appcast.xml
