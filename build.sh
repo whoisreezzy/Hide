@@ -1,14 +1,14 @@
 #!/bin/zsh
 # Builds Hide in Release mode to build/Hide.app.
-# Signs with the first Apple Development certificate, or ad hoc if there is none.
+# Signs with the self-signed "Hide" certificate, or ad hoc if there is none.
 # macOS resets the app's permissions after each ad hoc rebuild.
 set -euo pipefail
 cd "${0:A:h}"
 
-identity=$(security find-identity -v -p codesigning | awk '/Apple Development/ { print $2; exit }')
+identity=$(security find-identity -p codesigning | awk '/"Hide"/ { print $2; exit }')
 settings=(ONLY_ACTIVE_ARCH=YES CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= "CODE_SIGN_IDENTITY=${identity:--}")
-# With the hardened runtime, an ad hoc app can't load the embedded Sparkle framework.
-[[ -n $identity ]] || settings+=(ENABLE_HARDENED_RUNTIME=NO)
+# Without this, Xcode adds an entitlement that lets debuggers attach to the app.
+settings+=(CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO)
 
 xcodebuild -quiet -project Hide.xcodeproj -scheme Hide -configuration Release \
     -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath build/DerivedData "${settings[@]}" build
