@@ -28,7 +28,7 @@ fi
 
 out=build/release
 mkdir -p $out
-rm -f $out/Hide-*.zip $out/appcast.xml
+rm -f $out/Hide-*.zip(N) $out/appcast.xml
 ditto -c -k --keepParent build/Hide.app $out/Hide-$version.zip
 # Leave only the installed copy: with two, macOS can open the wrong one.
 rm -rf build/Hide.app
