@@ -30,6 +30,7 @@ out=build/release
 mkdir -p $out
 rm -f $out/Hide-*.zip(N) $out/appcast.xml
 ditto -c -k --keepParent build/Hide.app $out/Hide-$version.zip
+./installer.sh build/Hide.app build/Hide.dmg
 # Leave only the installed copy: with two, macOS can open the wrong one.
 rm -rf build/Hide.app
 build/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast --account Hide --maximum-deltas 0 \
@@ -39,4 +40,4 @@ grep -q 'sparkle:edSignature' $out/appcast.xml
 git commit -qm "Release $version" -- $project
 trap - ERR
 git push -q origin HEAD:dev
-gh release create "v$version" $out/Hide-$version.zip $out/appcast.xml --repo $repo --target dev --title "Hide $version" --generate-notes
+gh release create "v$version" build/Hide.dmg $out/Hide-$version.zip $out/appcast.xml --repo $repo --target dev --title "Hide $version" --generate-notes
