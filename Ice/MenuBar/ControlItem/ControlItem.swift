@@ -434,6 +434,9 @@ final class ControlItem {
         guard !isAddedToMenuBar else {
             return
         }
+        if identifier == .visible {
+            ControlItemDefaults.repairVisiblePosition()
+        }
         statusItem.isVisible = true
     }
 
@@ -461,7 +464,7 @@ final class ControlItem {
 
         switch event.type {
         case .leftMouseDown:
-            let modifierFlags = NSEvent.modifierFlags
+            let modifierFlags = NSEvent.modifierFlags.subtracting(.capsLock)
 
             // Running this from a Task seems to improve the visual
             // responsiveness of the status item's button.
@@ -503,7 +506,7 @@ final class ControlItem {
         let menu = NSMenu(title: "Ice")
 
         let settingsItem = NSMenuItem(
-            title: "Ice Settings…",
+            title: String(localized: "Ice Settings…"),
             action: #selector(AppDelegate.openSettingsWindow),
             keyEquivalent: ","
         )
@@ -513,7 +516,7 @@ final class ControlItem {
         menu.addItem(.separator())
 
         let searchItem = NSMenuItem(
-            title: "Search Menu Bar Items",
+            title: String(localized: "Search Menu Bar Items"),
             action: #selector(showSearchPanel),
             keyEquivalent: ""
         )
@@ -538,7 +541,9 @@ final class ControlItem {
                 continue
             }
             let item = NSMenuItem(
-                title: "\(section.isHidden ? "Show" : "Hide") \(name.displayString) Section",
+                title: section.isHidden
+                    ? String(localized: "Show \(name.displayString) Section")
+                    : String(localized: "Hide \(name.displayString) Section"),
                 action: #selector(toggleMenuBarSection),
                 keyEquivalent: ""
             )
@@ -556,18 +561,20 @@ final class ControlItem {
 
         menu.addItem(.separator())
 
-        let checkForUpdatesItem = NSMenuItem(
-            title: "Check for Updates…",
-            action: #selector(checkForUpdates),
-            keyEquivalent: ""
-        )
-        checkForUpdatesItem.target = self
-        menu.addItem(checkForUpdatesItem)
+        if appState.updatesManager.hasUpdateFeed {
+            let checkForUpdatesItem = NSMenuItem(
+                title: "Check for Updates…",
+                action: #selector(checkForUpdates),
+                keyEquivalent: ""
+            )
+            checkForUpdatesItem.target = self
+            menu.addItem(checkForUpdatesItem)
 
-        menu.addItem(.separator())
+            menu.addItem(.separator())
+        }
 
         let quitItem = NSMenuItem(
-            title: "Quit Ice",
+            title: String(localized: "Quit Ice"),
             action: #selector(NSApp.terminate),
             keyEquivalent: "q"
         )
@@ -636,6 +643,18 @@ enum ControlItemDefaults {
         Self[key, oldAutosaveName] = nil
     }
 
+    /// Moves the Ice icon back to the visible section if its position was
+    /// lost, or if it ended up in the hidden section, where the user can't
+    /// reach it. Positions are measured from the right edge of the screen.
+    fileprivate static func repairVisiblePosition() {
+        let visible = Self[.preferredPosition, ControlItem.Identifier.visible.rawValue]
+        let hidden = Self[.preferredPosition, ControlItem.Identifier.hidden.rawValue]
+        if let visible, visible <= hidden ?? .infinity {
+            return
+        }
+        Self[.preferredPosition, ControlItem.Identifier.visible.rawValue] = 0
+    }
+
     /// Performs some initial required setup work before the
     /// creation of a control item.
     fileprivate static func preflightSetup(for controlItem: ControlItem) {
@@ -643,15 +662,13 @@ enum ControlItemDefaults {
 
         // Visible and hidden control items should be added before
         // existing items in the status bar.
-        if ControlItemDefaults[.preferredPosition, autosaveName] == nil {
-            switch controlItem.identifier {
-            case .visible:
-                ControlItemDefaults[.preferredPosition, autosaveName] = 0
-            case .hidden:
-                ControlItemDefaults[.preferredPosition, autosaveName] = 1
-            case .alwaysHidden:
-                break
-            }
+        switch controlItem.identifier {
+        case .visible:
+            repairVisiblePosition()
+        case .hidden where ControlItemDefaults[.preferredPosition, autosaveName] == nil:
+            ControlItemDefaults[.preferredPosition, autosaveName] = 1
+        case .hidden, .alwaysHidden:
+            break
         }
 
         // The control item should be visible by default. We change

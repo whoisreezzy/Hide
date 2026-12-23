@@ -17,9 +17,9 @@ final class MenuBarSection {
         /// A string to show in the interface.
         var displayString: String {
             switch self {
-            case .visible: "Visible"
-            case .hidden: "Hidden"
-            case .alwaysHidden: "Always-Hidden"
+            case .visible: String(localized: "Visible")
+            case .hidden: String(localized: "Hidden")
+            case .alwaysHidden: String(localized: "Always-Hidden")
             }
         }
 
@@ -182,7 +182,9 @@ final class MenuBarSection {
                     case .alwaysHidden:
                         await menuBarManager.iceBarPanel.show(section: .alwaysHidden, on: screen)
                     }
-                    startRehideChecks()
+                    if !isHidden {
+                        startRehideChecks()
+                    }
                 }
             }
 
@@ -214,7 +216,6 @@ final class MenuBarSection {
         }
 
         menuBarManager.iceBarPanel.close() // Make sure Ice Bar is always closed.
-        menuBarManager.showOnHoverAllowed = true
 
         switch name {
         case _ where useIceBar, .visible, .hidden:
@@ -225,7 +226,7 @@ final class MenuBarSection {
             controlItem.state = .hideSection
         }
 
-        stopRehideChecks()
+        stopAllRehideChecks()
     }
 
     /// Toggles the visibility of the section.
@@ -235,8 +236,7 @@ final class MenuBarSection {
 
     /// Starts running checks to determine when to rehide the section.
     private func startRehideChecks() {
-        rehideTimer?.invalidate()
-        rehideMonitor?.stop()
+        stopAllRehideChecks()
 
         guard
             let appState,
@@ -284,6 +284,14 @@ final class MenuBarSection {
         }
 
         rehideMonitor?.start()
+    }
+
+    /// Stops the checks for every section, as the section being hidden
+    /// isn't always the one that started them.
+    private func stopAllRehideChecks() {
+        for section in menuBarManager?.sections ?? [] {
+            section.stopRehideChecks()
+        }
     }
 
     /// Stops running checks to determine when to rehide the section.

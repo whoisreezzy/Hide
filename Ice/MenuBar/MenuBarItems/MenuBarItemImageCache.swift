@@ -75,7 +75,7 @@ final class MenuBarItemImageCache: ObservableObject {
         if let appState {
             Publishers.Merge3(
                 // Update every 3 seconds at minimum.
-                Timer.publish(every: 3, on: .main, in: .default).autoconnect().replace(with: ()),
+                ScreenLock.timerWhileUnlocked(every: 3),
 
                 // Update when the active space or screen parameters change.
                 Publishers.Merge(
@@ -265,7 +265,9 @@ final class MenuBarItemImageCache: ObservableObject {
         }
 
         await MainActor.run { [newImages] in
-            images.merge(newImages) { (_, new) in new }
+            // Drop the images of items that no longer exist.
+            let tags = Set(appState.itemManager.itemCache.managedItems.map { $0.tag })
+            images = images.filter { tags.contains($0.key) }.merging(newImages) { (_, new) in new }
         }
     }
 

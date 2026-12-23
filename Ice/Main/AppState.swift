@@ -28,9 +28,6 @@ final class AppState: ObservableObject {
     /// Manager for the state of the menu bar.
     let menuBarManager = MenuBarManager()
 
-    /// Manager for the menu bar's appearance.
-    let appearanceManager = MenuBarAppearanceManager()
-
     /// Manager for menu bar item spacing.
     let spacingManager = MenuBarItemSpacingManager()
 
@@ -66,7 +63,6 @@ final class AppState: ObservableObject {
             await MenuBarItemService.Connection.shared.start()
         }
 
-        appearanceManager.performSetup(with: self)
         hidEventManager.performSetup(with: self)
         await itemManager.performSetup(with: self)
         imageCache.performSetup(with: self)

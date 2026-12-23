@@ -29,6 +29,9 @@ final class MenuBarItemManager: ObservableObject {
     /// A timer for rehiding temporarily shown menu bar items.
     private var rehideTimer: Timer?
 
+    /// A Boolean value that indicates whether the screen is locked.
+    private var isScreenLocked = false
+
     /// Timestamp of the most recent menu bar item move operation.
     private var lastMoveOperationTimestamp: ContinuousClock.Instant?
 
@@ -54,11 +57,33 @@ final class MenuBarItemManager: ObservableObject {
 
         NSWorkspace.shared.publisher(for: \.runningApplications)
             .delay(for: 0.25, scheduler: DispatchQueue.main)
-            .discardMerge(Timer.publish(every: 5, on: .main, in: .default).autoconnect())
+            .discardMerge(ScreenLock.timerWhileUnlocked(every: 5))
             .debounce(for: 1, scheduler: DispatchQueue.main)
             .sink { [weak self] in
                 guard let self else {
                     return
+                }
+                Task {
+                    await self.cacheItemsIfNeeded()
+                }
+            }
+            .store(in: &c)
+
+        ScreenLock.isLockedPublisher
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] isLocked in
+                guard let self else {
+                    return
+                }
+                logger.info("Screen \(isLocked ? "locked, pausing" : "unlocked, resuming", privacy: .public) timers")
+                isScreenLocked = isLocked
+                if isLocked {
+                    rehideTimer?.invalidate()
+                    return
+                }
+                if !temporarilyShownItemContexts.isEmpty {
+                    runRehideTimer(for: 1)
                 }
                 Task {
                     await self.cacheItemsIfNeeded()
@@ -291,6 +316,7 @@ extension MenuBarItemManager {
         displayID: CGDirectDisplayID?
     ) async {
         var context = CacheContext(controlItems: controlItems, displayID: displayID)
+        let allItems = items + [controlItems.hidden, controlItems.alwaysHidden].compactMap { $0 }
 
         for item in items where context.isValidForCaching(item) {
             if item.sourcePID == nil {
@@ -302,7 +328,7 @@ extension MenuBarItemManager {
                 // Cache temporarily shown items as if they were in their original locations.
                 // Keep track of them separately and use their return destinations to insert
                 // them into the cache once all other items have been handled.
-                context.temporarilyShownItems.append((item, temp.returnDestination))
+                context.temporarilyShownItems.append((item, temp.returnDestination(in: allItems)))
                 continue
             }
 
@@ -360,6 +386,7 @@ extension MenuBarItemManager {
                 // ???: Is clearing the cache the best thing to do here?
                 logger.warning("Missing control item for hidden section, clearing menu bar item cache")
                 itemCache = ItemCache(displayID: nil)
+                await cacheActor.clearCachedItemWindowIDs() // Ensure next cache isn't skipped.
                 return
             }
 
@@ -428,27 +455,27 @@ extension MenuBarItemManager {
         var errorDescription: String? {
             switch self {
             case .cannotComplete:
-                "Operation could not be completed"
+                String(localized: "Operation could not be completed")
             case .invalidEventSource:
-                "Invalid event source"
+                String(localized: "Invalid event source")
             case .missingMouseLocation:
-                "Missing mouse location"
+                String(localized: "Missing mouse location")
             case .eventCreationFailure(let item):
-                "Could not create event for \"\(item.displayName)\""
+                String(localized: "Could not create event for \"\(item.displayName)\"")
             case .eventOperationTimeout(let item):
-                "Event operation timed out for \"\(item.displayName)\""
+                String(localized: "Event operation timed out for \"\(item.displayName)\"")
             case .itemNotMovable(let item):
-                "\"\(item.displayName)\" is not movable"
+                String(localized: "\"\(item.displayName)\" is not movable")
             case .itemResponseTimeout(let item):
-                "\"\(item.displayName)\" took too long to respond"
+                String(localized: "\"\(item.displayName)\" took too long to respond")
             case .missingItemBounds(let item):
-                "Missing bounds rectangle for \"\(item.displayName)\""
+                String(localized: "Missing bounds rectangle for \"\(item.displayName)\"")
             }
         }
 
         var recoverySuggestion: String? {
             if case .itemNotMovable = self { return nil }
-            return "Please try again. If the error persists, please file a bug report."
+            return String(localized: "Please try again. If the error persists, please file a bug report.")
         }
     }
 
@@ -458,7 +485,7 @@ extension MenuBarItemManager {
     /// - Parameter duration: The duration that certain types of input
     ///   events must not have occured within in order to return `true`.
     private nonisolated func hasUserPausedInput(for duration: Duration) -> Bool {
-        NSEvent.modifierFlags.isEmpty &&
+        NSEvent.modifierFlags.subtracting(.capsLock).isEmpty &&
         !MouseHelpers.lastMovementOccurred(within: duration) &&
         !MouseHelpers.lastScrollWheelOccurred(within: duration) &&
         !MouseHelpers.isButtonPressed()
@@ -562,6 +589,43 @@ extension MenuBarItemManager {
         source.localEventsSuppressionInterval = 0
     }
 
+    /// Enables the given event taps, posts the entry event, and waits
+    /// until the stream finishes, or until the timeout expires.
+    private nonisolated func runEventTaps(
+        _ eventTaps: [EventTap],
+        entryEvent: CGEvent,
+        location: EventTap.Location,
+        item: MenuBarItem,
+        finished: AsyncStream<Void>,
+        timeout: Duration
+    ) async throws {
+        // Iterating the stream ends on cancellation, so an app that never
+        // responds can't block the operation past its timeout.
+        let timeoutTask = Task(timeout: timeout) {
+            for eventTap in eventTaps {
+                eventTap.enable()
+            }
+            entryEvent.post(to: location)
+            for await _ in finished { }
+            try Task.checkCancellation()
+        }
+        let result = await timeoutTask.result
+        // Callbacks run on the main thread, so disable the taps there to
+        // make sure none are running when the taps are released.
+        await MainActor.run {
+            for eventTap in eventTaps {
+                eventTap.disable()
+            }
+        }
+        do {
+            try result.get()
+        } catch is TaskTimeoutError {
+            throw EventError.eventOperationTimeout(item)
+        } catch {
+            throw EventError.cannotComplete
+        }
+    }
+
     /// Posts an event to the given menu bar item and waits until
     /// it is received before returning.
     ///
@@ -598,87 +662,70 @@ extension MenuBarItemManager {
         let firstLocation = EventTap.Location.pid(pid)
         let secondLocation = EventTap.Location.sessionEventTap
 
+        let totalTimeout = timeout * count
         var count = count
-        var eventTaps = [EventTap]()
+        let (finished, finish) = AsyncStream.makeStream(of: Void.self)
 
-        let timeoutTask = Task(timeout: timeout * count) {
-            try await withCheckedThrowingContinuation { continuation in
-                // Listen for the following events at the first location
-                // and perform the following actions:
-                //
-                // - Entry event: Decrement the count and post the real
-                //   event to the second location (handled in EventTap 2).
-                // - Exit event: Resume the continuation.
-                //
-                // These events serve as start (or continue) and stop
-                // signals, and are discarded.
-                let eventTap1 = EventTap(
-                    label: "EventTap 1",
-                    type: .null,
-                    location: firstLocation,
-                    placement: .headInsertEventTap,
-                    option: .defaultTap
-                ) { tap, rEvent in
-                    if rEvent.matches(entryEvent, byIntegerFields: [.eventSourceUserData]) {
-                        count -= 1
-                        event.post(to: secondLocation)
-                        return nil
-                    }
-                    if rEvent.matches(exitEvent, byIntegerFields: [.eventSourceUserData]) {
-                        tap.disable()
-                        continuation.resume()
-                        return nil
-                    }
-                    return rEvent
-                }
-
-                // Listen for the real event at the second location and,
-                // depending on the count, post either the entry or exit
-                // event to the first location (handled in EventTap 1).
-                let eventTap2 = EventTap(
-                    label: "EventTap 2",
-                    type: event.type,
-                    location: secondLocation,
-                    placement: .tailAppendEventTap,
-                    option: .listenOnly
-                ) { tap, rEvent in
-                    guard rEvent.matches(event, byIntegerFields: CGEventField.menuBarItemEventFields) else {
-                        return rEvent
-                    }
-                    if count <= 0 {
-                        tap.disable()
-                        exitEvent.post(to: firstLocation)
-                    } else {
-                        entryEvent.post(to: firstLocation)
-                    }
-                    rEvent.setTargetPID(pid)
-                    return rEvent
-                }
-
-                // Keep the taps alive.
-                eventTaps.append(eventTap1)
-                eventTaps.append(eventTap2)
-
-                Task {
-                    await withTaskCancellationHandler {
-                        eventTap1.enable()
-                        eventTap2.enable()
-                        entryEvent.post(to: firstLocation)
-                    } onCancel: {
-                        eventTap1.disable()
-                        eventTap2.disable()
-                        continuation.resume(throwing: CancellationError())
-                    }
-                }
+        // Listen for the following events at the first location
+        // and perform the following actions:
+        //
+        // - Entry event: Decrement the count and post the real
+        //   event to the second location (handled in EventTap 2).
+        // - Exit event: Finish the stream.
+        //
+        // These events serve as start (or continue) and stop
+        // signals, and are discarded.
+        let eventTap1 = EventTap(
+            label: "EventTap 1",
+            type: .null,
+            location: firstLocation,
+            placement: .headInsertEventTap,
+            option: .defaultTap
+        ) { tap, rEvent in
+            if rEvent.matches(entryEvent, byIntegerFields: [.eventSourceUserData]) {
+                count -= 1
+                event.post(to: secondLocation)
+                return nil
             }
+            if rEvent.matches(exitEvent, byIntegerFields: [.eventSourceUserData]) {
+                tap.disable()
+                finish.finish()
+                return nil
+            }
+            return rEvent
         }
-        do {
-            try await timeoutTask.value
-        } catch is TaskTimeoutError {
-            throw EventError.eventOperationTimeout(item)
-        } catch {
-            throw EventError.cannotComplete
+
+        // Listen for the real event at the second location and,
+        // depending on the count, post either the entry or exit
+        // event to the first location (handled in EventTap 1).
+        let eventTap2 = EventTap(
+            label: "EventTap 2",
+            type: event.type,
+            location: secondLocation,
+            placement: .tailAppendEventTap,
+            option: .listenOnly
+        ) { tap, rEvent in
+            guard rEvent.matches(event, byIntegerFields: CGEventField.menuBarItemEventFields) else {
+                return rEvent
+            }
+            if count <= 0 {
+                tap.disable()
+                exitEvent.post(to: firstLocation)
+            } else {
+                entryEvent.post(to: firstLocation)
+            }
+            rEvent.setTargetPID(pid)
+            return rEvent
         }
+
+        try await runEventTaps(
+            [eventTap1, eventTap2],
+            entryEvent: entryEvent,
+            location: firstLocation,
+            item: item,
+            finished: finished,
+            timeout: totalTimeout
+        )
     }
 
     /// Casts forbidden magic to make a menu bar item receive and
@@ -693,11 +740,14 @@ extension MenuBarItemManager {
     ///   - count: The number of times to repeat the operation. As it
     ///     is considerably more efficient, prefer increasing this value
     ///     over repeatedly calling `scrombleEvent`.
+    ///   - cursorLocation: A location to move the cursor to as soon as
+    ///     the item receives the event.
     private nonisolated func scrombleEvent(
         _ event: CGEvent,
         item: MenuBarItem,
         timeout: Duration,
-        repeating count: Int = 1
+        repeating count: Int = 1,
+        cursorLocation: CGPoint? = nil
     ) async throws {
         MouseHelpers.hideCursor()
         defer {
@@ -717,111 +767,94 @@ extension MenuBarItemManager {
         let firstLocation = EventTap.Location.pid(pid)
         let secondLocation = EventTap.Location.sessionEventTap
 
+        let totalTimeout = timeout * count
         var count = count
-        var eventTaps = [EventTap]()
+        let (finished, finish) = AsyncStream.makeStream(of: Void.self)
 
-        let timeoutTask = Task(timeout: timeout * count) {
-            try await withCheckedThrowingContinuation { continuation in
-                // Listen for the following events at the first location
-                // and perform the following actions:
-                //
-                // - Entry event: Decrement the count and post the real
-                //   event to the second location (handled in EventTap 2).
-                // - Exit event: Resume the continuation.
-                //
-                // These events serve as start (or continue) and stop
-                // signals, and are discarded.
-                let eventTap1 = EventTap(
-                    label: "EventTap 1",
-                    type: .null,
-                    location: firstLocation,
-                    placement: .headInsertEventTap,
-                    option: .defaultTap
-                ) { tap, rEvent in
-                    if rEvent.matches(entryEvent, byIntegerFields: [.eventSourceUserData]) {
-                        count -= 1
-                        event.post(to: secondLocation)
-                        return nil
-                    }
-                    if rEvent.matches(exitEvent, byIntegerFields: [.eventSourceUserData]) {
-                        tap.disable()
-                        continuation.resume()
-                        return nil
-                    }
-                    return rEvent
-                }
-
-                // Listen for the real event at the second location and
-                // post the real event to the first location (handled in
-                // EventTap 3).
-                let eventTap2 = EventTap(
-                    label: "EventTap 2",
-                    type: event.type,
-                    location: secondLocation,
-                    placement: .tailAppendEventTap,
-                    option: .listenOnly
-                ) { tap, rEvent in
-                    guard rEvent.matches(event, byIntegerFields: CGEventField.menuBarItemEventFields) else {
-                        return rEvent
-                    }
-                    if count <= 0 {
-                        tap.disable()
-                    }
-                    event.post(to: firstLocation)
-                    rEvent.setTargetPID(pid)
-                    return rEvent
-                }
-
-                // Listen for the real event at the first location and,
-                // depending on the count, post either the entry or exit
-                // event to the first location (handled in EventTap 1).
-                let eventTap3 = EventTap(
-                    label: "EventTap 3",
-                    type: event.type,
-                    location: firstLocation,
-                    placement: .headInsertEventTap,
-                    option: .listenOnly
-                ) { tap, rEvent in
-                    guard rEvent.matches(event, byIntegerFields: CGEventField.menuBarItemEventFields) else {
-                        return rEvent
-                    }
-                    if count <= 0 {
-                        tap.disable()
-                        exitEvent.post(to: firstLocation)
-                    } else {
-                        entryEvent.post(to: firstLocation)
-                    }
-                    rEvent.setTargetPID(pid)
-                    return rEvent
-                }
-
-                // Keep the taps alive.
-                eventTaps.append(eventTap1)
-                eventTaps.append(eventTap2)
-                eventTaps.append(eventTap3)
-
-                Task {
-                    await withTaskCancellationHandler {
-                        eventTap1.enable()
-                        eventTap2.enable()
-                        eventTap3.enable()
-                        entryEvent.post(to: firstLocation)
-                    } onCancel: {
-                        eventTap1.disable()
-                        eventTap2.disable()
-                        eventTap3.disable()
-                        continuation.resume(throwing: CancellationError())
-                    }
-                }
+        // Listen for the following events at the first location
+        // and perform the following actions:
+        //
+        // - Entry event: Decrement the count and post the real
+        //   event to the second location (handled in EventTap 2).
+        // - Exit event: Finish the stream.
+        //
+        // These events serve as start (or continue) and stop
+        // signals, and are discarded.
+        let eventTap1 = EventTap(
+            label: "EventTap 1",
+            type: .null,
+            location: firstLocation,
+            placement: .headInsertEventTap,
+            option: .defaultTap
+        ) { tap, rEvent in
+            if rEvent.matches(entryEvent, byIntegerFields: [.eventSourceUserData]) {
+                count -= 1
+                event.post(to: secondLocation)
+                return nil
             }
+            if rEvent.matches(exitEvent, byIntegerFields: [.eventSourceUserData]) {
+                tap.disable()
+                finish.finish()
+                return nil
+            }
+            return rEvent
         }
-        do {
-            try await timeoutTask.value
-        } catch is TaskTimeoutError {
-            throw EventError.eventOperationTimeout(item)
-        } catch {
-            throw EventError.cannotComplete
+
+        // Listen for the real event at the second location and
+        // post the real event to the first location (handled in
+        // EventTap 3).
+        let eventTap2 = EventTap(
+            label: "EventTap 2",
+            type: event.type,
+            location: secondLocation,
+            placement: .tailAppendEventTap,
+            option: .listenOnly
+        ) { tap, rEvent in
+            guard rEvent.matches(event, byIntegerFields: CGEventField.menuBarItemEventFields) else {
+                return rEvent
+            }
+            if count <= 0 {
+                tap.disable()
+            }
+            event.post(to: firstLocation)
+            rEvent.setTargetPID(pid)
+            return rEvent
         }
+
+        // Listen for the real event at the first location and,
+        // depending on the count, post either the entry or exit
+        // event to the first location (handled in EventTap 1).
+        let eventTap3 = EventTap(
+            label: "EventTap 3",
+            type: event.type,
+            location: firstLocation,
+            placement: .headInsertEventTap,
+            option: .listenOnly
+        ) { tap, rEvent in
+            guard rEvent.matches(event, byIntegerFields: CGEventField.menuBarItemEventFields) else {
+                return rEvent
+            }
+            if let cursorLocation {
+                MouseHelpers.warpCursor(to: cursorLocation)
+            }
+            if count <= 0 {
+                tap.disable()
+                exitEvent.post(to: firstLocation)
+            } else {
+                entryEvent.post(to: firstLocation)
+            }
+            rEvent.setTargetPID(pid)
+            return rEvent
+        }
+
+        try await runEventTaps(
+            [eventTap1, eventTap2, eventTap3],
+            entryEvent: entryEvent,
+            location: firstLocation,
+            item: item,
+            finished: finished,
+            timeout: totalTimeout
+        )
     }
 }
 
@@ -888,6 +921,15 @@ extension MenuBarItemManager {
     ) async throws -> (start: CGPoint, end: CGPoint) {
         let itemBounds = try await getCurrentBounds(for: item)
         let targetBounds = try await getCurrentBounds(for: destination.targetItem)
+        if #unavailable(macOS 26.0) {
+            // Grab the item where it is and drop it on the target's edge, like
+            // a real drag. If grabbed elsewhere, it barely moves and jumps back.
+            let endX = switch destination {
+            case .leftOfItem: targetBounds.minX
+            case .rightOfItem: targetBounds.maxX
+            }
+            return (itemBounds.center, CGPoint(x: endX, y: itemBounds.midY))
+        }
         switch destination {
         case .leftOfItem:
             var start = CGPoint(x: targetBounds.minX, y: targetBounds.minY)
@@ -922,9 +964,10 @@ extension MenuBarItemManager {
     ) async throws -> Bool {
         let itemBounds = try await getCurrentBounds(for: item)
         let targetBounds = try await getCurrentBounds(for: destination.targetItem)
+        // Bounds can be fractional on scaled displays, so allow a 1 point difference.
         return switch destination {
-        case .leftOfItem: itemBounds.maxX == targetBounds.minX
-        case .rightOfItem: itemBounds.minX == targetBounds.maxX
+        case .leftOfItem: abs(itemBounds.maxX - targetBounds.minX) <= 1
+        case .rightOfItem: abs(itemBounds.minX - targetBounds.maxX) <= 1
         }
     }
 
@@ -1017,6 +1060,9 @@ extension MenuBarItemManager {
         var timeout = getMoveOperationTimeout(for: item)
         logger.debug("Move operation timeout: \(timeout)")
 
+        let isBeingShown = !Bridging.isWindowOnScreen(item.windowID)
+            && Bridging.isWindowOnScreen(destination.targetItem.windowID)
+
         lastMoveOperationTimestamp = .now
         MouseHelpers.hideCursor()
         defer {
@@ -1027,16 +1073,18 @@ extension MenuBarItemManager {
         }
 
         do {
+            // A dragged item follows the cursor, which the system keeps on screen.
+            // Without moving it, the item flashes over the Apple logo.
             try await scrombleEvent(
                 mouseDown,
                 item: item,
-                timeout: timeout
+                timeout: timeout,
+                cursorLocation: isBeingShown ? targetPoints.end : nil
             )
-            itemOrigin = try await waitForMoveEventResponse(
-                from: item,
-                initialOrigin: itemOrigin,
-                timeout: timeout
-            )
+            // Items that are already on screen don't move until they're dropped,
+            // so give the drag time to start instead of waiting for a response.
+            await eventSleep()
+            itemOrigin = try await getCurrentBounds(for: item).origin
             try await scrombleEvent(
                 mouseUp,
                 item: item,
@@ -1107,7 +1155,28 @@ extension MenuBarItemManager {
             MouseHelpers.showCursor()
         }
 
-        let maxAttempts = 8
+        // The system also delivers the events to the frontmost app, which opens
+        // the Apple menu if the item is past the left edge of the screen. Those
+        // copies lose their window identifier.
+        let strayEventTap = EventTap(
+            label: "Stray move events",
+            types: [.leftMouseDown, .leftMouseUp],
+            location: .annotatedSessionEventTap,
+            placement: .headInsertEventTap,
+            option: .defaultTap
+        ) { _, event in
+            let isStray = event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid())
+                && event.getIntegerValueField(.eventTargetUnixProcessID) != 0
+                && event.getIntegerValueField(.windowID) == 0
+            return isStray ? nil : event
+        }
+        strayEventTap.enable()
+        defer {
+            strayEventTap.disable()
+        }
+
+        // Every failed attempt is visible as a jump, so don't try for long.
+        let maxAttempts = 3
         for n in 1...maxAttempts {
             guard !Task.isCancelled else {
                 throw EventError.cannotComplete
@@ -1118,6 +1187,11 @@ extension MenuBarItemManager {
                     return
                 }
                 try await postMoveEvents(item: item, destination: destination)
+                // The item can move briefly, then jump back to where it was.
+                await eventSleep(for: .milliseconds(50))
+                guard try await itemHasCorrectPosition(item: item, for: destination) else {
+                    throw EventError.itemResponseTimeout(item)
+                }
                 logger.debug("Attempt \(n, privacy: .public) succeeded, finished with move")
                 return
             } catch {
@@ -1161,6 +1235,11 @@ extension MenuBarItemManager {
             eventSemaphore.signal()
         }
 
+        // Off screen clicks land on the Apple menu.
+        guard Bridging.isWindowOnScreen(item.windowID) else {
+            throw EventError.cannotComplete
+        }
+
         let clickPoint = try await getCurrentBounds(for: item).center
         let mouseLocation = try getMouseLocation()
         let source = try getEventSource()
@@ -1182,10 +1261,20 @@ extension MenuBarItemManager {
                 source: source,
                 type: .click(clickTypes.up),
                 location: clickPoint
+            ),
+            let extraMouseUp = CGEvent.menuBarItemEvent(
+                item: item,
+                source: source,
+                type: .click(clickTypes.up),
+                location: clickPoint
             )
         else {
             throw EventError.eventCreationFailure(item)
         }
+
+        // Some apps (e.g. Electron) only respond to a mouse up with a click
+        // count of 1. The extra one must not count as another click.
+        extraMouseUp.setIntegerValueField(.mouseEventClickState, value: 0)
 
         MouseHelpers.hideCursor()
         defer {
@@ -1202,14 +1291,18 @@ extension MenuBarItemManager {
             try await postEventWithBarrier(
                 mouseUp,
                 to: item,
-                timeout: timeout,
-                repeating: 2 // Double mouse up prevents invalid item state.
+                timeout: timeout
+            )
+            try await postEventWithBarrier(
+                extraMouseUp, // Double mouse up prevents invalid item state.
+                to: item,
+                timeout: timeout
             )
         } catch {
             do {
                 logger.warning("Click events failed, posting fallback")
                 try await postEventWithBarrier(
-                    mouseUp,
+                    extraMouseUp,
                     to: item,
                     timeout: timeout,
                     repeating: 2 // Double mouse up prevents invalid item state.
@@ -1280,7 +1373,10 @@ extension MenuBarItemManager {
         let tag: MenuBarItemTag
 
         /// The destination to return the item to.
-        let returnDestination: MoveDestination
+        private let returnDestination: MoveDestination
+
+        /// The section to return the item to.
+        private let section: MenuBarSection.Name
 
         /// The window of the item's shown interface.
         var shownInterfaceWindow: WindowInfo?
@@ -1310,9 +1406,24 @@ extension MenuBarItemManager {
             return current.isOnScreen
         }
 
-        init(tag: MenuBarItemTag, returnDestination: MoveDestination) {
+        init(tag: MenuBarItemTag, returnDestination: MoveDestination, section: MenuBarSection.Name) {
             self.tag = tag
             self.returnDestination = returnDestination
+            self.section = section
+        }
+
+        /// Returns the destination to return the item to, falling back to
+        /// the end of its section if the original target no longer exists.
+        func returnDestination(in items: [MenuBarItem]) -> MoveDestination {
+            let targetWindowID = returnDestination.targetItem.windowID
+            if items.contains(where: { $0.windowID == targetWindowID }) {
+                return returnDestination
+            }
+            let controlItemTag: MenuBarItemTag = section == .alwaysHidden ? .alwaysHiddenControlItem : .hiddenControlItem
+            guard let controlItem = items.first(matching: controlItemTag) else {
+                return returnDestination
+            }
+            return .leftOfItem(controlItem)
         }
     }
 
@@ -1334,7 +1445,8 @@ extension MenuBarItemManager {
     /// Schedules a timer for the given interval that rehides the
     /// temporarily shown items when fired.
     private func runRehideTimer(for interval: TimeInterval? = nil) {
-        guard let appState else {
+        // Unlocking the screen starts the timer again.
+        guard let appState, !isScreenLocked else {
             return
         }
         let interval = interval ?? appState.settings.advanced.tempShowInterval
@@ -1382,6 +1494,8 @@ extension MenuBarItemManager {
             return
         }
 
+        let section = itemCache.address(for: item.tag)?.section ?? .hidden
+
         // Remove all items up to and including the hidden control item.
         if let index = items.firstIndex(matching: .hiddenControlItem) {
             items.removeSubrange(...index)
@@ -1406,7 +1520,7 @@ extension MenuBarItemManager {
         guard let targetItem = items.first else {
             logger.warning("Not enough room to show \(item.logString, privacy: .public)")
             let alert = NSAlert()
-            alert.messageText = "Not enough room to show \"\(item.displayName)\""
+            alert.messageText = String(localized: "Not enough room to show \"\(item.displayName)\"")
             alert.runModal()
             return
         }
@@ -1425,7 +1539,7 @@ extension MenuBarItemManager {
             return
         }
 
-        let context = TemporarilyShownItemContext(tag: item.tag, returnDestination: destination)
+        let context = TemporarilyShownItemContext(tag: item.tag, returnDestination: destination, section: section)
         temporarilyShownItemContexts.append(context)
 
         rehideTimer?.invalidate()
@@ -1499,7 +1613,7 @@ extension MenuBarItemManager {
                 continue
             }
             do {
-                try await move(item: item, to: context.returnDestination)
+                try await move(item: item, to: context.returnDestination(in: items))
             } catch {
                 context.rehideAttempts += 1
                 logger.warning(
@@ -1644,13 +1758,6 @@ private enum MenuBarItemEventType {
             case .leftMouseDown, .leftMouseUp: .left
             case .rightMouseDown, .rightMouseUp: .right
             case .otherMouseDown, .otherMouseUp: .center
-            }
-        }
-
-        var clickState: Int64 {
-            switch self {
-            case .leftMouseDown, .rightMouseDown, .otherMouseDown: 1
-            case .leftMouseUp, .rightMouseUp, .otherMouseUp: 0
             }
         }
     }
@@ -1825,8 +1932,8 @@ private extension CGEvent {
     }
 
     private func setClickState(for type: MenuBarItemEventType) {
-        if case .click(let subtype) = type {
-            setIntegerValueField(.mouseEventClickState, value: subtype.clickState)
+        if case .click = type {
+            setIntegerValueField(.mouseEventClickState, value: 1)
         }
     }
 }

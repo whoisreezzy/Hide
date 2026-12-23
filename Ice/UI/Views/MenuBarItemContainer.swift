@@ -17,7 +17,6 @@ struct MenuBarItemContainer<Content: View>: View {
     }
 
     @ObservedObject private var appState: AppState
-    @ObservedObject private var appearanceManager: MenuBarAppearanceManager
     @ObservedObject private var menuBarManager: MenuBarManager
 
     private let accessor: ColorInfoAccessor
@@ -36,13 +35,8 @@ struct MenuBarItemContainer<Content: View>: View {
         colorInfo?.isBright == true ? .black : .white
     }
 
-    private var configuration: MenuBarAppearancePartialConfiguration {
-        appearanceManager.configuration.current
-    }
-
     init(appState: AppState, accessor: ColorInfoAccessor, @ViewBuilder content: () -> Content) {
         self.appState = appState
-        self.appearanceManager = appState.appearanceManager
         self.menuBarManager = appState.menuBarManager
         self.accessor = accessor
         self.content = content()
@@ -54,11 +48,6 @@ struct MenuBarItemContainer<Content: View>: View {
             .background {
                 contentBackground
             }
-            .overlay {
-                contentOverlay
-                    .opacity(0.2)
-                    .allowsHitTesting(false)
-            }
     }
 
     @ViewBuilder
@@ -69,20 +58,6 @@ struct MenuBarItemContainer<Content: View>: View {
             Color(cgColor: colorInfo.color)
         } else {
             Color.defaultLayoutBar
-        }
-    }
-
-    @ViewBuilder
-    private var contentOverlay: some View {
-        if !appState.activeSpace.isFullscreen {
-            if case .solid = configuration.tintKind {
-                Color(cgColor: configuration.tintColor)
-            } else if
-                case .gradient = configuration.tintKind,
-                let color = configuration.tintGradient.averageColor()
-            {
-                Color(cgColor: color)
-            }
         }
     }
 }

@@ -33,7 +33,7 @@ struct AboutSettingsPane: View {
         if let date = updatesManager.lastUpdateCheckDate {
             date.formatted(date: .abbreviated, time: .standard)
         } else {
-            "Never"
+            String(localized: "Never")
         }
     }
 
@@ -60,11 +60,13 @@ struct AboutSettingsPane: View {
             appIconAndCopyrightSection
                 .layoutPriority(1)
 
-            Spacer(minLength: 0)
-                .frame(maxHeight: 20)
+            if updatesManager.hasUpdateFeed {
+                Spacer(minLength: 0)
+                    .frame(maxHeight: 20)
 
-            updatesSection
-                .layoutPriority(1)
+                updatesSection
+                    .layoutPriority(1)
+            }
         }
         .padding(.top, 5)
         .padding([.horizontal, .bottom], 30)

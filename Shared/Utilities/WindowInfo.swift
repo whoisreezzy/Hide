@@ -121,10 +121,11 @@ extension WindowInfo {
     static func wallpaperWindow(from windows: [WindowInfo], for display: CGDirectDisplayID) -> WindowInfo? {
         let displayBounds = CGDisplayBounds(display)
         return windows.first { window in
-            // Wallpaper window belongs to the Dock process.
-            window.owningApplication?.bundleIdentifier == "com.apple.dock" &&
+            // Wallpaper window belongs to the Dock process. Looking up the
+            // process is slow, so do it last.
             window.title?.hasPrefix("Wallpaper") == true &&
-            displayBounds.contains(window.bounds)
+            displayBounds.contains(window.bounds) &&
+            window.owningApplication?.bundleIdentifier == "com.apple.dock"
         }
     }
 

@@ -179,6 +179,11 @@ final class IceBarPanel: NSPanel {
             Logger.default.error("Cache update failed when showing IceBarPanel - \(error)")
         }
 
+        // The panel may have been closed while the caches were updating.
+        guard currentSection == section else {
+            return
+        }
+
         contentView = IceBarHostingView(
             appState: appState,
             colorManager: colorManager,
@@ -274,70 +279,45 @@ private struct IceBarContentView: View {
         itemManager.itemCache.managedItems(for: section)
     }
 
-    private var configuration: MenuBarAppearanceConfigurationV2 {
-        appState.appearanceManager.configuration
-    }
-
     private var horizontalPadding: CGFloat {
         if #available(macOS 26.0, *) {
             return 3
         }
-        return configuration.hasRoundedShape ? 7 : 5
+        return 5
     }
 
     private var verticalPadding: CGFloat {
         if #available(macOS 26.0, *) {
-            return screen.hasNotch && configuration.hasRoundedShape ? 2 : 0
+            return 0
         }
         return screen.hasNotch ? 0 : 2
     }
 
     private var contentHeight: CGFloat? {
-        guard let menuBarHeight = screen.getMenuBarHeight() else {
-            return nil
-        }
-        if configuration.shapeKind != .noShape && configuration.isInset && screen.hasNotch {
-            return menuBarHeight - appState.appearanceManager.menuBarInsetAmount * 2
-        }
-        return menuBarHeight
+        screen.getMenuBarHeight()
     }
 
     private var clipShape: some InsettableShape {
-        if configuration.hasRoundedShape {
-            RoundedRectangle(cornerRadius: frame.height / 2, style: .circular)
-        } else if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *) {
             RoundedRectangle(cornerRadius: frame.height / 4, style: .continuous)
         } else {
             RoundedRectangle(cornerRadius: frame.height / 5, style: .continuous)
         }
     }
 
-    private var shadowOpacity: CGFloat {
-        configuration.current.hasShadow ? 0.5 : 0.33
-    }
-
     var body: some View {
-        ZStack {
-            content
-                .frame(height: contentHeight)
-                .padding(.horizontal, horizontalPadding)
-                .padding(.vertical, verticalPadding)
-                .menuBarItemContainer(appState: appState, colorInfo: colorManager.colorInfo)
-                .foregroundStyle(colorManager.colorInfo?.color.brightness ?? 0 > 0.67 ? .black : .white)
-                .clipShape(clipShape)
-                .shadow(color: .black.opacity(shadowOpacity), radius: 2.5)
-
-            if configuration.current.hasBorder {
-                clipShape
-                    .inset(by: configuration.current.borderWidth / 2)
-                    .stroke(lineWidth: configuration.current.borderWidth)
-                    .foregroundStyle(Color(cgColor: configuration.current.borderColor))
-            }
-        }
-        .padding(5)
-        .frame(maxWidth: screen.frame.width)
-        .fixedSize()
-        .onFrameChange(update: $frame)
+        content
+            .frame(height: contentHeight)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
+            .menuBarItemContainer(appState: appState, colorInfo: colorManager.colorInfo)
+            .foregroundStyle(colorManager.colorInfo?.color.brightness ?? 0 > 0.67 ? .black : .white)
+            .clipShape(clipShape)
+            .shadow(color: .black.opacity(0.33), radius: 2.5)
+            .padding(5)
+            .frame(maxWidth: screen.frame.width)
+            .fixedSize()
+            .onFrameChange(update: $frame)
     }
 
     @ViewBuilder

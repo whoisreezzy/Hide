@@ -29,19 +29,16 @@ final class MenuBarItemSpacingManager {
         let failedApps: [String]
 
         var errorDescription: String? {
-            "The following applications failed to quit and were not restarted:\n" + failedApps.joined(separator: "\n")
+            String(localized: "The following applications failed to quit and were not restarted:") + "\n" + failedApps.joined(separator: "\n")
         }
 
         var recoverySuggestion: String? {
-            "You may need to log out for the changes to take effect."
+            String(localized: "You may need to log out for the changes to take effect.")
         }
     }
 
     /// Logger for the menu bar item spacing manager.
     private let logger = Logger(category: "MenuBarItemSpacingManager")
-
-    /// Delay before force terminating an app.
-    private let forceTerminateDelay = 1
 
     /// The offset to apply to the default spacing and padding.
     /// Does not take effect until ``applyOffset()`` is called.
@@ -72,45 +69,53 @@ final class MenuBarItemSpacingManager {
         try await runCommand("defaults", with: ["-currentHost", "write", "-globalDomain", key.rawValue, "-int", String(key.defaultValue + offset)])
     }
 
-    /// Asynchronously signals the given app to quit.
-    private func signalAppToQuit(_ app: NSRunningApplication) async throws {
-        if app.isTerminated {
-            logger.debug("Application \"\(app.logString, privacy: .public)\" is already terminated")
-            return
-        } else {
-            logger.debug("Signaling application \"\(app.logString, privacy: .public)\" to quit")
+    /// Waits up to the given duration for the app to terminate.
+    private func waitForTermination(of app: NSRunningApplication, timeout: Duration) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while !app.isTerminated, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
         }
+        return app.isTerminated
+    }
 
+    /// Returns a Boolean value that indicates whether the given app is
+    /// a background agent that belongs to the system.
+    private func isSystemAgent(_ app: NSRunningApplication) -> Bool {
+        app.bundleIdentifier?.hasPrefix("com.apple.") == true && app.activationPolicy != .regular
+    }
+
+    /// Returns a Boolean value that indicates whether the given app has
+    /// a window on screen, not counting its menu bar items.
+    private func hasOpenWindow(_ app: NSRunningApplication) -> Bool {
+        WindowInfo.createWindows(option: .onScreen).contains { window in
+            window.ownerPID == app.processIdentifier && window.layer < CGWindowLevelForKey(.statusWindow)
+        }
+    }
+
+    /// Asynchronously signals the given app to quit.
+    ///
+    /// Background apps that ignore the signal are force terminated. Apps
+    /// that appear in the Dock or have an open window may be asking the
+    /// user to save their work, so they are left running.
+    private func signalAppToQuit(_ app: NSRunningApplication) async {
+        logger.debug("Signaling application \"\(app.logString, privacy: .public)\" to quit")
         app.terminate()
 
-        var cancellable: AnyCancellable?
-        return try await withCheckedThrowingContinuation { continuation in
-            let timeoutTask = Task {
-                try await Task.sleep(for: .seconds(forceTerminateDelay))
-                if !app.isTerminated {
-                    logger.debug(
-                        """
-                        Application \"\(app.logString, privacy: .public)\" did not terminate within \
-                        \(self.forceTerminateDelay, privacy: .public) seconds, attempting to force terminate
-                        """
-                    )
-                    app.forceTerminate()
-                }
-            }
+        let isSystemAgent = isSystemAgent(app)
 
-            cancellable = app.publisher(for: \.isTerminated).sink { [weak self] isTerminated in
-                guard
-                    let self,
-                    isTerminated
-                else {
-                    return
-                }
-                timeoutTask.cancel()
-                cancellable?.cancel()
-                logger.debug("Application \"\(app.logString, privacy: .public)\" terminated successfully")
-                continuation.resume()
-            }
+        if await waitForTermination(of: app, timeout: .seconds(isSystemAgent ? 1 : 5)) {
+            logger.debug("Application \"\(app.logString, privacy: .public)\" terminated successfully")
+            return
         }
+
+        guard isSystemAgent || (app.activationPolicy != .regular && !hasOpenWindow(app)) else {
+            logger.warning("Application \"\(app.logString, privacy: .public)\" did not quit, so leaving it running")
+            return
+        }
+
+        logger.debug("Force terminating application \"\(app.logString, privacy: .public)\"")
+        app.forceTerminate()
+        _ = await waitForTermination(of: app, timeout: .seconds(1))
     }
 
     /// Asynchronously launches the app at the given URL.
@@ -136,11 +141,16 @@ final class MenuBarItemSpacingManager {
         else {
             throw RelaunchError()
         }
-        try await signalAppToQuit(app)
-        if app.isTerminated {
-            try await launchApp(at: url, bundleIdentifier: bundleIdentifier)
-        } else {
+        let isSystemAgent = isSystemAgent(app)
+        await signalAppToQuit(app)
+        guard app.isTerminated else {
             throw RelaunchError()
+        }
+        do {
+            try await launchApp(at: url, bundleIdentifier: bundleIdentifier)
+        } catch where isSystemAgent {
+            // The system relaunches its own agents, often before we do.
+            logger.debug("System relaunches \"\(app.logString, privacy: .public)\": \(error, privacy: .public)")
         }
     }
 
@@ -170,24 +180,13 @@ final class MenuBarItemSpacingManager {
                     app.bundleIdentifier != "com.apple.controlcenter", // ControlCenter handles its own relaunch, so skip it.
                     app != .current
                 else {
-                    break
+                    continue
                 }
                 group.addTask { @MainActor in
                     do {
                         try await self.relaunchApp(app)
                     } catch {
-                        guard let name = app.localizedName else {
-                            return
-                        }
-                        if app.bundleIdentifier == "com.apple.Spotlight" {
-                            // Spotlight automatically relaunches, so only consider it a failure if it never quit.
-                            if
-                                let latestSpotlightInstance = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Spotlight").first,
-                                latestSpotlightInstance.processIdentifier == app.processIdentifier
-                            {
-                                failedApps.append(name)
-                            }
-                        } else {
+                        if let name = app.localizedName {
                             failedApps.append(name)
                         }
                     }
@@ -198,12 +197,9 @@ final class MenuBarItemSpacingManager {
         try? await Task.sleep(for: .milliseconds(100))
 
         if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.controlcenter").first {
-            do {
-                try await signalAppToQuit(app)
-            } catch {
-                if let name = app.localizedName {
-                    failedApps.append(name)
-                }
+            await signalAppToQuit(app)
+            if !app.isTerminated, let name = app.localizedName {
+                failedApps.append(name)
             }
         }
 

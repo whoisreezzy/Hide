@@ -13,7 +13,6 @@ enum HotkeyAction: String, Codable, CaseIterable {
 
     // Other
     case enableIceBar = "EnableIceBar"
-    case toggleApplicationMenus = "ToggleApplicationMenus"
 
     @MainActor
     func perform(appState: AppState) {
@@ -23,25 +22,15 @@ enum HotkeyAction: String, Codable, CaseIterable {
                 return
             }
             section.toggle()
-            // Prevent the section from automatically rehiding after mouse movement.
-            if !section.isHidden {
-                appState.menuBarManager.showOnHoverAllowed = false
-            }
         case .toggleAlwaysHiddenSection:
             guard let section = appState.menuBarManager.section(withName: .alwaysHidden) else {
                 return
             }
             section.toggle()
-            // Prevent the section from automatically rehiding after mouse movement.
-            if !section.isHidden {
-                appState.menuBarManager.showOnHoverAllowed = false
-            }
         case .searchMenuBarItems:
             appState.menuBarManager.searchPanel.toggle()
         case .enableIceBar:
             appState.settings.general.useIceBar.toggle()
-        case .toggleApplicationMenus:
-            appState.menuBarManager.toggleApplicationMenus()
         }
     }
 }

@@ -20,7 +20,6 @@ struct HotkeysSettingsPane: View {
             }
             IceSection("Other") {
                 hotkeyRecorder(forAction: .enableIceBar)
-                hotkeyRecorder(forAction: .toggleApplicationMenus)
             }
         }
     }
@@ -38,8 +37,6 @@ struct HotkeysSettingsPane: View {
                     Text("Search menu bar items")
                 case .enableIceBar:
                     Text("Enable the Ice Bar")
-                case .toggleApplicationMenus:
-                    Text("Toggle application menus")
                 }
             }
         }

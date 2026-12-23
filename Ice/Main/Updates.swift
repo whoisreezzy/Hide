@@ -12,6 +12,9 @@ final class UpdatesManager: NSObject, ObservableObject {
     /// A Boolean value that indicates whether the user can check for updates.
     @Published var canCheckForUpdates = false
 
+    /// A Boolean value that indicates whether this build has an update feed.
+    let hasUpdateFeed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil
+
     /// The date of the last update check.
     @Published var lastUpdateCheckDate: Date?
 
@@ -20,7 +23,7 @@ final class UpdatesManager: NSObject, ObservableObject {
 
     /// The underlying updater controller.
     private(set) lazy var updaterController = SPUStandardUpdaterController(
-        startingUpdater: true,
+        startingUpdater: hasUpdateFeed,
         updaterDelegate: self,
         userDriverDelegate: self
     )

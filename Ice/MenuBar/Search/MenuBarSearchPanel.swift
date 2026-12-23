@@ -118,6 +118,11 @@ final class MenuBarSearchPanel: NSPanel {
         Task {
             await appState.imageCache.updateCache()
 
+            // The panel may have been closed while the cache was updating.
+            guard appState.navigationState.isSearchPresented else {
+                return
+            }
+
             let hostingView = MenuBarSearchHostingView(appState: appState, model: model, displayID: screen.displayID, panel: self)
             hostingView.setFrameSize(hostingView.intrinsicContentSize)
             setFrame(hostingView.frame, display: true)
@@ -415,7 +420,7 @@ private struct ShowItemButton: View {
     var body: some View {
         Button(action: action) {
             HStack {
-                Text("\(Bridging.isWindowOnScreen(item.windowID) ? "Click" : "Show") Item")
+                Text(Bridging.isWindowOnScreen(item.windowID) ? "Click Item" : "Show Item")
                     .padding(.leading, 5)
 
                 Image(systemName: "return")

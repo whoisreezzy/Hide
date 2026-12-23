@@ -27,9 +27,9 @@ struct GeneralSettingsPane: View {
     private var rehideIntervalKey: LocalizedStringKey {
         let formatted = settings.rehideInterval.formatted()
         if settings.rehideInterval == 1 {
-            return LocalizedStringKey(formatted + " second")
+            return "\(formatted) second"
         } else {
-            return LocalizedStringKey(formatted + " seconds")
+            return "\(formatted) seconds"
         }
     }
 
@@ -45,9 +45,6 @@ struct GeneralSettingsPane: View {
                 iceBarOptions
             }
             IceSection {
-                showOptions
-            }
-            IceSection {
                 rehideOptions
             }
             IceSection {
@@ -60,7 +57,7 @@ struct GeneralSettingsPane: View {
 
     @ViewBuilder
     private var appOptions: some View {
-        LaunchAtLogin.Toggle()
+        LaunchAtLogin.Toggle { Text("Launch at login") }
     }
 
     // MARK: Ice Icon Options
@@ -155,7 +152,7 @@ struct GeneralSettingsPane: View {
     @ViewBuilder
     private func iceIconMenuItem(for imageSet: ControlItemImageSet) -> some View {
         Label {
-            Text(imageSet.name.rawValue)
+            Text(LocalizedStringKey(imageSet.name.rawValue))
         } icon: {
             if let nsImage = imageSet.hidden.nsImage(for: appState) {
                 switch imageSet.name {
@@ -203,18 +200,6 @@ struct GeneralSettingsPane: View {
                 Text("The Ice Bar is centered below the Ice icon.")
             }
         }
-    }
-
-    // MARK: Show Options
-
-    @ViewBuilder
-    private var showOptions: some View {
-        Toggle("Show on click", isOn: $settings.showOnClick)
-            .annotation("Click inside an empty area of the menu bar to show hidden menu bar items.")
-        Toggle("Show on hover", isOn: $settings.showOnHover)
-            .annotation("Hover over an empty area of the menu bar to show hidden menu bar items.")
-        Toggle("Show on scroll", isOn: $settings.showOnScroll)
-            .annotation("Scroll or swipe in the menu bar to show hidden menu bar items.")
     }
 
     // MARK: Rehide Options

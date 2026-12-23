@@ -37,7 +37,6 @@ extension MigrationManager {
 
         results += [
             migrate0_10_1(),
-            migrate0_11_10(),
             migrate0_11_13(),
             migrate0_11_13_1(),
         ]
@@ -258,63 +257,6 @@ extension MigrationManager {
     }
 }
 
-// MARK: - Migrate 0.11.10
-
-extension MigrationManager {
-    /// Performs all migrations for the `0.11.10` release.
-    private func migrate0_11_10() -> MigrationResult {
-        guard !Defaults.bool(forKey: .hasMigrated0_11_10) else {
-            return .success
-        }
-        let result = migrateAppearanceConfiguration0_11_10()
-        switch result {
-        case .success, .successButShowAlert:
-            Defaults.set(true, forKey: .hasMigrated0_11_10)
-            logger.info("Successfully migrated to 0.11.10 settings")
-        case .failureAndLogError:
-            break
-        }
-        return result
-    }
-
-    private func migrateAppearanceConfiguration0_11_10() -> MigrationResult {
-        guard let oldData = Defaults.data(forKey: .menuBarAppearanceConfiguration) else {
-            if Defaults.object(forKey: .menuBarAppearanceConfiguration) != nil {
-                logger.warning("Previous menu bar appearance data is corrupted")
-            }
-            // This is either the first launch, or the data is malformed.
-            // Either way, not much to do here.
-            return .success
-        }
-        do {
-            let oldConfiguration = try decoder.decode(MenuBarAppearanceConfigurationV1.self, from: oldData)
-            let newConfiguration = withMutableCopy(of: MenuBarAppearanceConfigurationV2.defaultConfiguration) { configuration in
-                let partialConfiguration = MenuBarAppearancePartialConfiguration(
-                    hasShadow: oldConfiguration.hasShadow,
-                    hasBorder: oldConfiguration.hasBorder,
-                    borderColor: oldConfiguration.borderColor,
-                    borderWidth: oldConfiguration.borderWidth,
-                    tintKind: oldConfiguration.tintKind,
-                    tintColor: oldConfiguration.tintColor,
-                    tintGradient: oldConfiguration.tintGradient
-                )
-                configuration.lightModeConfiguration = partialConfiguration
-                configuration.darkModeConfiguration = partialConfiguration
-                configuration.staticConfiguration = partialConfiguration
-                configuration.shapeKind = oldConfiguration.shapeKind
-                configuration.fullShapeInfo = oldConfiguration.fullShapeInfo
-                configuration.splitShapeInfo = oldConfiguration.splitShapeInfo
-                configuration.isInset = oldConfiguration.isInset
-            }
-            let newData = try encoder.encode(newConfiguration)
-            Defaults.set(newData, forKey: .menuBarAppearanceConfigurationV2)
-        } catch {
-            return .failureAndLogError(.appearanceConfigurationMigrationError(error))
-        }
-        return .success
-    }
-}
-
 // MARK: - Migrate 0.11.13
 
 extension MigrationManager {
@@ -324,17 +266,12 @@ extension MigrationManager {
             return .success
         }
 
-        migrateAppearanceConfiguration0_11_13()
         migrateSectionDividers0_11_13()
 
         Defaults.set(true, forKey: .hasMigrated0_11_13)
         logger.info("Successfully migrated to 0.11.13 settings")
 
         return .success
-    }
-
-    private func migrateAppearanceConfiguration0_11_13() {
-        Defaults.removeObject(forKey: .menuBarAppearanceConfiguration)
     }
 
     private func migrateSectionDividers0_11_13() {
@@ -437,7 +374,6 @@ extension MigrationManager {
         case invalidMenuBarSectionsJSONObject(Any)
         case hotkeyMigrationError(any Error)
         case controlItemMigrationError(any Error)
-        case appearanceConfigurationMigrationError(any Error)
         case combinedError([any Error])
 
         var description: String {
@@ -448,8 +384,6 @@ extension MigrationManager {
                 "Error migrating hotkeys: \(error)"
             case .controlItemMigrationError(let error):
                 "Error migrating control items: \(error)"
-            case .appearanceConfigurationMigrationError(let error):
-                "Error migrating menu bar appearance configuration: \(error)"
             case .combinedError(let errors):
                 "The following errors occurred: \(errors)"
             }

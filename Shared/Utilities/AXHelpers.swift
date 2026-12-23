@@ -7,11 +7,15 @@ import AXSwift
 import Cocoa
 
 enum AXHelpers {
-    private static let queue = DispatchQueue.targetingGlobal(
-        label: "AXHelpers.queue",
-        qos: .userInteractive,
-        attributes: .concurrent
-    )
+    private static let queue: DispatchQueue = {
+        // The default timeout is 6 seconds, so one hung app would freeze Ice.
+        UIElement.globalMessagingTimeout = 0.25
+        return DispatchQueue.targetingGlobal(
+            label: "AXHelpers.queue",
+            qos: .userInteractive,
+            attributes: .concurrent
+        )
+    }()
 
     @discardableResult
     static func isProcessTrusted(prompt: Bool = false) -> Bool {
